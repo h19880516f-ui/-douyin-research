@@ -109,7 +109,13 @@ def apply_filters(page, labels):
         page.mouse.move(x, y, steps=8)
         time.sleep(1.2)
         try:
-            el = page.locator(f"text={lab} >> visible=true").first
+            cands = page.locator(f"text=\"{lab}\" >> visible=true")
+            el = cands.first
+            for i in range(min(cands.count(), 8)):
+                bb = cands.nth(i).bounding_box()
+                if bb and bb["x"] >= 860:  # 筛选面板在页面右侧，避开卡片里同名文字
+                    el = cands.nth(i)
+                    break
             el.hover(timeout=8000)
             el.click(timeout=8000)
         except Exception as e:
@@ -192,6 +198,8 @@ def row_of(a, kw):
         "链接": f"https://www.douyin.com/video/{a.get('aweme_id')}",
         "_play": ((a.get("video") or {}).get("play_addr") or {}).get("url_list") or [],
         "_suggest": suggest_of(a),
+        "_imgs": [(im.get("url_list") or []) for im in (a.get("images") or [])],
+        "图片数": len(a.get("images") or []),
     }
 
 
@@ -214,6 +222,11 @@ def video_one(a, hot):
     want = {"sort_type": sort_v, "publish_time": time_v}
     if dur_v:
         want["filter_duration"] = dur_v
+    tuwen = a.形式 == "图文"
+    if tuwen:
+        # 「内容形式」只在「综合」页签的筛选里有；选图文后数据走 general/search/single，条件在 filter_selected 里
+        labels.append("图文")
+        want = {"sort_type": sort_v, "publish_time": time_v, "content_type": "2"}
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
@@ -234,9 +247,15 @@ def video_one(a, hot):
                 except Exception:
                     pass
                 return
-            if "/aweme/v1/web/search/item/" not in r.url:
+            api = "/aweme/v1/web/general/search/single/" if tuwen else "/aweme/v1/web/search/item/"
+            if api not in r.url:
                 return
             q = {k: v[0] for k, v in parse_qs(urlparse(r.url).query).items()}
+            if tuwen:
+                try:
+                    q.update({k: str(v) for k, v in json.loads(q.get("filter_selected") or "{}").items()})
+                except Exception:
+                    return
             if labels:
                 if q.get("is_filter_search") != "1":
                     return
@@ -255,7 +274,8 @@ def video_one(a, hot):
                     got.append(x)
 
         page.on("response", on_resp)
-        page.goto(f"https://www.douyin.com/search/{quote(a.keyword)}?type=video", wait_until="domcontentloaded")
+        page.goto(f"https://www.douyin.com/search/{quote(a.keyword)}?type={'general' if tuwen else 'video'}",
+                  wait_until="domcontentloaded")
         human_pause(5, 8)
         ok = wait_captcha(page) and apply_filters(page, labels)
         tries = 0
@@ -288,6 +308,10 @@ def video_one(a, hot):
         if a.时长 != "不限":
             lo, hi = DUR_SEC[a.时长]
             drop(lambda r: not (lo <= r["时长秒"] < hi), f"时长不在「{a.时长}」范围")
+        if tuwen:
+            drop(lambda r: "图文" not in r["标记"], "不是图文")
+        elif a.形式 == "视频":
+            drop(lambda r: "图文" in r["标记"], "是图文")
         if a.去广告:
             drop(lambda r: "广告" in r["标记"] or "带货" in r["标记"], "广告/带货")
         if a.排序 == "最多赞":
@@ -304,7 +328,24 @@ def video_one(a, hot):
             vdir = VIDEO_DIR / f"搜索_{a.keyword}_{stamp}"
             vdir.mkdir(parents=True, exist_ok=True)
             for r in rows[: a.转文字]:
-                if "图文" in r["标记"] or not r["_play"]:
+                if "图文" in r["标记"]:
+                    d = vdir / f"{r['排名']:02d}_{r['作品ID']}"
+                    d.mkdir(exist_ok=True)
+                    n = 0
+                    for k, urls in enumerate(r["_imgs"], 1):
+                        for u in urls:
+                            try:
+                                resp = ctx.request.get(u, headers={"Referer": "https://www.douyin.com/"}, timeout=60000)
+                                if resp.ok and len(resp.body()) > 3000:
+                                    (d / f"{k:02d}.jpg").write_bytes(resp.body())
+                                    n += 1
+                                    break
+                            except Exception:
+                                continue
+                    say(f"已下载图文 {d.name}：{n}/{len(r['_imgs'])} 张")
+                    human_pause(2, 4)
+                    continue
+                if not r["_play"]:
                     continue
                 fn = vdir / f"{r['排名']:02d}_{r['作品ID']}.mp4"
                 for u in r["_play"]:
@@ -320,7 +361,10 @@ def video_one(a, hot):
         ctx.close()
 
     if a.转文字 and rows:
-        subprocess.run([str(PY), str(HERE / "转文字.py"), str(vdir)], check=False)
+        if any(p.suffix == ".mp4" for p in vdir.iterdir()):
+            subprocess.run([str(PY), str(HERE / "转文字.py"), str(vdir)], check=False)
+        if any(p.is_dir() for p in vdir.iterdir()):
+            subprocess.run([str(PY), str(HERE / "图文转文字.py"), str(vdir)] + (["--留图"] if a.留视频 else []), check=False)
         for r in rows[: a.转文字]:
             t = vdir / f"{r['排名']:02d}_{r['作品ID']}.txt"
             if t.exists():
@@ -334,10 +378,11 @@ def video_one(a, hot):
         return []
 
     # ---------- 写文件 ----------
-    cond = f"排序{a.排序}_时间{a.时间}_时长{a.时长}" + ("_去广告" if a.去广告 else "")
+    cond = (f"排序{a.排序}_时间{a.时间}_" + ("图文" if tuwen else f"时长{a.时长}")
+            + ("_只视频" if a.形式 == "视频" else "") + ("_去广告" if a.去广告 else ""))
     base = OUT_DIR / f"{stamp}_{a.keyword}_{cond}"
     cols = ["排名", "关键词", "作品ID", "作者", "作者粉丝", "标题", "发布", "时长秒", "赞", "评", "藏", "转",
-            "藏赞比", "转赞比", "标记", "依据", "口播全文", "链接"]
+            "藏赞比", "转赞比", "图片数", "标记", "依据", "口播全文", "链接"]
     with open(f"{base}.csv", "w", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
         w.writeheader()
@@ -348,16 +393,20 @@ def video_one(a, hot):
     sug = Counter(w for r in rows for w in r["_suggest"])
     md = [f"# 爆款对标表：{a.keyword}", "",
           f"- 抓取时间：{datetime.now():%Y-%m-%d %H:%M}（抖音网页版，浏览器代搜）",
-          f"- 条件：排序 {a.排序}｜发布时间 {'不限' if a.时间 == '不限' else a.时间 + ' 天内'}｜时长 {a.时长}"
+          f"- 条件：排序 {a.排序}｜发布时间 {'不限' if a.时间 == '不限' else a.时间 + ' 天内'}｜"
+          + ("内容形式 图文" if tuwen else f"时长 {a.时长}" + ("｜只要视频" if a.形式 == "视频" else ""))
           + ("｜已去掉广告和带货" if a.去广告 else ""),
           f"- 共 {len(rows)} 条；藏赞比＝收藏÷点赞，越高说明越「有用、想留着看」",
-          "- 「选题角度」一列由 Claude 读标题和口播后填写", "",
+          "- 「选题角度」一列由 Claude 读标题和口播后填写"]
+    if tuwen:
+        md.append("- 图文走「综合」页，网页不给作者粉丝数，显示为 —；需要粉丝数就用 users 搜作者名")
+    md += ["",
           "| # | 标题 | 作者（粉丝） | 发布 | 时长 | 赞 | 藏 | 评 | 转 | 藏赞比 | 标记 | 选题角度 |",
           "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         title = r["标题"][:40].replace("|", "｜")
-        md.append(f"| {r['排名']} | [{title}]({r['链接']}) | {r['作者']}（{r['作者粉丝']}） | {r['发布'][5:]} | "
-                  f"{fmt_dur(r['时长秒'])} | {r['赞']} | {r['藏']} | {r['评']} | {r['转']} | {r['藏赞比']} | {r['标记']} |  |")
+        md.append(f"| {r['排名']} | [{title}]({r['链接']}) | {r['作者']}（{r['作者粉丝'] or '—'}） | {r['发布'][5:]} | "
+                  f"{(str(r['图片数']) + '图') if '图文' in r['标记'] else fmt_dur(r['时长秒'])} | {r['赞']} | {r['藏']} | {r['评']} | {r['转']} | {r['藏赞比']} | {r['标记']} |  |")
     if removed:
         md += ["", f"## 被去掉的 {len(removed)} 条（要放回来就跟 Claude 说）", "",
                "| 标题 | 作者 | 发布 | 赞 | 藏 | 去掉原因 | 依据 |", "|---|---|---|---|---|---|---|"]
@@ -368,7 +417,7 @@ def video_one(a, hot):
         md += ["", "## 大家还在搜（结果下方的搜索联想词，按出现次数）", "",
                "| 词 | 次数 |", "|---|---|"] + [f"| {w} | {n} |" for w, n in sug.most_common(30)]
     if texts:
-        md += ["", "## 口播全文（本机转写，medium 模型，专有名词可能有错；标【没转】的是非普通话）", ""]
+        md += ["", "## 口播全文 / 图文文字（视频：本机转写 medium 模型；图文：本机 OCR 读图。专有名词可能有错；标【没转】的是非普通话）", ""]
         for r in rows:
             if r["作品ID"] in texts:
                 md += [f"### {r['排名']}. {r['标题'][:40]}", "", texts[r["作品ID"]].read_text(encoding="utf-8").strip(), ""]
@@ -514,7 +563,9 @@ def main():
     v.add_argument("--条数", type=int, default=20)
     v.add_argument("--去广告", action="store_true")
     v.add_argument("--转文字", type=int, default=0, help="前 N 条下载并转口播全文，0＝不转")
-    v.add_argument("--留视频", action="store_true", help="转写后保留 mp4（默认删掉，只留文字）")
+    v.add_argument("--留视频", action="store_true", help="转写后保留 mp4 / 图片（默认删掉，只留文字）")
+    v.add_argument("--形式", choices=["不限", "视频", "图文"], default="不限",
+                   help="图文：走「综合」页的内容形式筛选，前 N 条用 OCR 读图片文字；时长筛选对图文不起作用")
     u = sub.add_parser("users")
     u.add_argument("keyword")
     u.add_argument("--条数", type=int, default=10)
@@ -525,6 +576,9 @@ def main():
     if a.cmd == "video":
         a.条数 = max(1, min(a.条数, 50))
         a.转文字 = max(0, min(a.转文字, 5))
+        if a.形式 == "图文" and a.时长 != "不限":
+            say("图文没有时长，--时长 改回不限")
+            a.时长 = "不限"
         a.keywords = a.keywords[:5]
         return cmd_video(a)
     return cmd_users(a)
